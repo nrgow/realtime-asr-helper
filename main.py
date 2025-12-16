@@ -1,5 +1,9 @@
+import argparse
 import copy
 import time
+from abc import ABC, abstractmethod
+from dataclasses import dataclass
+from math import gcd
 
 import nemo.collections.asr as nemo_asr
 import numpy as np
@@ -7,16 +11,183 @@ import pyaudio as pa
 import torch
 from nemo.collections.asr.models.rnnt_bpe_models import EncDecRNNTBPEModel
 from nemo.collections.asr.parts.utils.rnnt_utils import Hypothesis
-from omegaconf import OmegaConf, open_dict
+from omegaconf import OmegaConf
+from scipy.signal import resample_poly
+from silero_vad import VADIterator, load_silero_vad
+from ten_vad import TenVad
+
+
+@dataclass
+class VadDecision:
+    should_transcribe: bool
+    detected_end: bool
+
+
+class BaseVad(ABC):
+    @abstractmethod
+    def process(self, audio_data: np.ndarray) -> VadDecision: ...
+
+    def reset(self) -> None:
+        """Optional reset hook for stateful VAD backends."""
+        return None
+
+
+class PassthroughVAD(BaseVad):
+    def process(self, audio_data: np.ndarray) -> VadDecision:
+        return VadDecision(True, False)
+
+
+class SileroVAD(BaseVad):
+    def __init__(
+        self,
+        threshold: float,
+        target_sample_rate: int,
+        min_silence_duration_ms: int,
+    ) -> None:
+        self.threshold = threshold
+        self.target_sample_rate = target_sample_rate
+        self.min_silence_duration_ms = min_silence_duration_ms
+        self.window_size = 512 if target_sample_rate == 16000 else 256
+        self.device = torch.device("cpu")
+
+        self.model = load_silero_vad()
+        if hasattr(self.model, "to"):
+            self.model = self.model.to(self.device)
+        try:
+            first_param = next(self.model.parameters())
+            self.device = first_param.device
+        except Exception:
+            self.device = torch.device("cpu")
+
+        self.iterator = VADIterator(
+            self.model,
+            threshold=self.threshold,
+            sampling_rate=self.target_sample_rate,
+            min_silence_duration_ms=self.min_silence_duration_ms,
+        )
+
+    def process(self, audio_data: np.ndarray) -> VadDecision:
+        if audio_data.size == 0:
+            return VadDecision(True, False)
+
+        was_active = self.iterator.triggered
+        saw_start = False
+        saw_end = False
+
+        total = audio_data.shape[0]
+        num_windows = (total + self.window_size - 1) // self.window_size
+        for i in range(num_windows):
+            start = i * self.window_size
+            end = min(start + self.window_size, total)
+            window = audio_data[start:end]
+            if window.shape[0] < self.window_size:
+                window = np.pad(window, (0, self.window_size - window.shape[0]))
+
+            tensor = torch.from_numpy(window).to(self.device)
+            with torch.no_grad():
+                event = self.iterator(tensor)
+
+            if isinstance(event, dict):
+                if "start" in event:
+                    saw_start = True
+                if "end" in event:
+                    saw_end = True
+
+        should_transcribe = was_active or saw_start or self.iterator.triggered
+        if saw_end and not should_transcribe:
+            should_transcribe = was_active
+
+        return VadDecision(should_transcribe, saw_end)
+
+    def reset(self) -> None:
+        self.iterator.reset_states()
+
+
+class TenVadBackend(BaseVad):
+    def __init__(
+        self,
+        threshold: float,
+        target_sample_rate: int,
+        min_silence_duration_ms: int,
+        hop_size: int = 256,
+    ) -> None:
+        self.threshold = threshold
+        self.target_sample_rate = target_sample_rate
+        self.min_silence_samples = int(
+            min_silence_duration_ms * target_sample_rate / 1000
+        )
+        self.hop_size = hop_size
+        self.detector = TenVad(hop_size=self.hop_size, threshold=self.threshold)
+        self.reset()
+
+    def reset(self) -> None:
+        self.triggered = False
+        self.silence_samples = 0
+
+    def process(self, audio_data: np.ndarray) -> VadDecision:
+        if audio_data.size == 0:
+            return VadDecision(True, False)
+
+        scaled_audio = np.clip(np.round(audio_data * 32768.0), -32768, 32767).astype(
+            np.int16
+        )
+        total = scaled_audio.shape[0]
+        num_windows = (total + self.hop_size - 1) // self.hop_size
+        if num_windows == 0:
+            return VadDecision(self.triggered, False)
+
+        if total % self.hop_size:
+            scaled_audio = np.pad(
+                scaled_audio,
+                (0, num_windows * self.hop_size - total),
+                mode="constant",
+            )
+
+        saw_start = False
+        saw_end = False
+
+        for i in range(num_windows):
+            start = i * self.hop_size
+            end = start + self.hop_size
+            window = scaled_audio[start:end]
+            probability, flags = self.detector.process(window)
+            is_speech = flags != 0 or probability >= self.threshold
+
+            if is_speech:
+                if not self.triggered:
+                    saw_start = True
+                self.triggered = True
+                self.silence_samples = 0
+            else:
+                if self.triggered:
+                    self.silence_samples += self.hop_size
+                    if self.silence_samples >= self.min_silence_samples:
+                        saw_end = True
+                        self.triggered = False
+                        self.silence_samples = 0
+
+        should_transcribe = self.triggered or saw_start or saw_end
+        return VadDecision(should_transcribe, saw_end)
 
 
 class RealtimeASR:
-    lookahead_size = 80 # in milliseconds
+    lookahead_size = 80  # in milliseconds
     ENCODER_STEP_LENGTH = 80  # ms
     TARGET_SAMPLE_RATE = 16000  # Hz expected by the model
+    VAD_SILENCE_DURATION_MS = 800  # how long of silence before resetting the stream
+    VAD_THRESHOLD = 0.3
 
-    def __init__(self, model_name="nvidia/parakeet_realtime_eou_120m-v1", input_sample_rate=TARGET_SAMPLE_RATE) -> None:
-        self.asr_model: EncDecRNNTBPEModel = nemo_asr.models.ASRModel.from_pretrained(model_name=model_name)
+    def __init__(
+        self,
+        model_name="nvidia/parakeet_realtime_eou_120m-v1",
+        input_sample_rate=TARGET_SAMPLE_RATE,
+        vad_free: bool = False,
+        vad_backend: str = "silero",
+        vad_threshold: float | None = None,
+    ) -> None:
+        self.asr_model: EncDecRNNTBPEModel = nemo_asr.models.ASRModel.from_pretrained(
+            model_name=model_name
+        )
         # Disable timestamp computation to keep streaming hypotheses mergeable.
         # When timestamps are dicts, NeMo's merge_ fails because it expects a list.
         self.asr_model.decoding.compute_timestamps = False
@@ -33,7 +204,7 @@ class RealtimeASR:
         self.preprocessor = self.init_preprocessor(self.asr_model)
         self.cache_last_channel, self.cache_last_time, self.cache_last_channel_len = (
             self.asr_model.encoder.get_initial_cache_state(batch_size=1)
-        )        
+        )
         self.num_channels = self.asr_model.cfg.preprocessor.features
         self.cache_pre_encode = torch.zeros(
             (1, self.num_channels, self.pre_encode_cache_size),
@@ -44,7 +215,12 @@ class RealtimeASR:
         self.pred_out_stream = None
         self.step_num = 0
         self.input_sample_rate = input_sample_rate
-
+        self.chunk_ms = self.lookahead_size + self.ENCODER_STEP_LENGTH
+        self.vad_free = vad_free
+        self.vad = self.init_vad(
+            backend=vad_backend,
+            vad_threshold=vad_threshold,
+        )
 
     def reset(self):
         # cache-aware models require some small section of the previous processed_signal to
@@ -52,7 +228,7 @@ class RealtimeASR:
         # so that we will do zero-padding for the very first chunk(s)
         self.cache_last_channel, self.cache_last_time, self.cache_last_channel_len = (
             self.asr_model.encoder.get_initial_cache_state(batch_size=1)
-        )        
+        )
         self.num_channels = self.asr_model.cfg.preprocessor.features
         self.cache_pre_encode = torch.zeros(
             (1, self.num_channels, self.pre_encode_cache_size),
@@ -62,20 +238,49 @@ class RealtimeASR:
         self.previous_hypotheses = None
         self.pred_out_stream = None
         self.step_num = 0
+        self.reset_vad_state()
+
+    def init_vad(self, backend: str, vad_threshold: float | None) -> BaseVad:
+        if self.vad_free:
+            return PassthroughVAD()
+
+        backend_lower = backend.lower()
+        effective_threshold = (
+            vad_threshold
+            if vad_threshold is not None
+            else (0.5 if backend_lower == "ten" else self.VAD_THRESHOLD)
+        )
+        if backend_lower == "silero":
+            return SileroVAD(
+                threshold=effective_threshold,
+                target_sample_rate=self.TARGET_SAMPLE_RATE,
+                min_silence_duration_ms=self.VAD_SILENCE_DURATION_MS,
+            )
+        if backend_lower == "ten":
+            return TenVadBackend(
+                threshold=effective_threshold,
+                target_sample_rate=self.TARGET_SAMPLE_RATE,
+                min_silence_duration_ms=self.VAD_SILENCE_DURATION_MS,
+            )
+
+        raise ValueError(f"Unknown VAD backend: {backend}")
+
+    def reset_vad_state(self):
+        if hasattr(self, "vad") and self.vad:
+            self.vad.reset()
 
     def resample_audio(self, audio: np.ndarray) -> np.ndarray:
         """Resample audio from the input sample rate to the target sample rate."""
         if self.input_sample_rate == self.TARGET_SAMPLE_RATE or audio.size == 0:
             return audio
 
-        target_length = int(audio.shape[0] * self.TARGET_SAMPLE_RATE / self.input_sample_rate)
-        if target_length <= 0:
-            return np.zeros(0, dtype=np.float32)
+        # Use polyphase filtering for higher-quality resampling than linear interpolation.
+        common_factor = gcd(int(self.TARGET_SAMPLE_RATE), int(self.input_sample_rate))
+        up = self.TARGET_SAMPLE_RATE // common_factor
+        down = self.input_sample_rate // common_factor
 
-        original_indices = np.arange(audio.shape[0])
-        target_indices = np.linspace(0, audio.shape[0] - 1, num=target_length, endpoint=True)
-        resampled = np.interp(target_indices, original_indices, audio)
-        return resampled.astype(np.float32)
+        resampled = resample_poly(audio, up=up, down=down, padtype="line")
+        return resampled.astype(np.float32, copy=False)
 
     # helper function for extracting transcriptions
     @staticmethod
@@ -127,10 +332,13 @@ class RealtimeASR:
         audio_data = audio_data / 32768.0
         audio_data = self.resample_audio(audio_data)
 
+        should_run_asr, vad_detected_end = self.should_transcribe(audio_data)
+        if not should_run_asr:
+            self.reset()
+            return None
+
         # get mel-spectrogram signal & length
-        processed_signal, processed_signal_length = self.preprocess_audio(
-            audio_data
-        )
+        processed_signal, processed_signal_length = self.preprocess_audio(audio_data)
 
         # prepend with cache_pre_encode
         processed_signal = torch.cat([self.cache_pre_encode, processed_signal], dim=-1)
@@ -159,24 +367,54 @@ class RealtimeASR:
                 self.cache_last_time,
                 self.cache_last_channel_len,
                 self.previous_hypotheses,
-            ) = tr 
+            ) = tr
 
         final_streaming_tran = self.extract_transcriptions(transcribed_texts)
         self.step_num += 1
 
-        return final_streaming_tran[0]
+        final_text = final_streaming_tran[0]
+
+        # Reset caches when ASR marks the end of an utterance or when VAD ends.
+        if "<EOU>" in final_text or vad_detected_end:
+            self.reset()
+
+        return final_text
+
+    def should_transcribe(self, audio_data: np.ndarray):
+        """Use the configured VAD backend to decide whether to feed audio to the ASR.
+
+        Returns a tuple of (should_transcribe, vad_detected_end) so callers can
+        run inference on chunks that contain the VAD end marker before resetting
+        caches for the next utterance.
+        """
+        decision = self.vad.process(audio_data)
+        return decision.should_transcribe, decision.detected_end
 
     def pyaudio_callback(self, in_data, frame_count, time_info, status):
         signal = np.frombuffer(in_data, dtype=np.int16)
         text = self.transcribe_chunk(signal)
-        print(text) #, end="\r")
-        if text.endswith("<EOU>"):
-            print("RESET")
-            self.reset()
+        if text:
+            print(text, end="\r")
+            if "<EOU>" in text:
+                print("\r\n", end="")
         return (in_data, pa.paContinue)
 
 
 def main():
+    parser = argparse.ArgumentParser(description="Realtime ASR")
+    parser.add_argument(
+        "--vad-free",
+        action="store_true",
+        help="Disable VAD gating so audio always streams to the ASR model.",
+    )
+    parser.add_argument(
+        "--vad-backend",
+        choices=["silero", "ten"],
+        default="silero",
+        help="Choose a VAD backend (ignored when --vad-free is set).",
+    )
+    args = parser.parse_args()
+
     SAMPLE_RATE = 48000  # Hz read from microphone
     chunk_size = RealtimeASR.lookahead_size + RealtimeASR.ENCODER_STEP_LENGTH
 
@@ -195,17 +433,19 @@ def main():
             print("Please type input device ID:")
             dev_idx = int(input())
 
-
-
-        stream = p.open(
-            format=pa.paInt16,
-            channels=1,
-            rate=SAMPLE_RATE,
-            input=True,
-            input_device_index=dev_idx,
-            stream_callback=RealtimeASR(input_sample_rate=SAMPLE_RATE).pyaudio_callback,
-            frames_per_buffer=int(SAMPLE_RATE * chunk_size / 1000) - 1,
-        )
+            stream = p.open(
+                format=pa.paInt16,
+                channels=1,
+                rate=SAMPLE_RATE,
+                input=True,
+                input_device_index=dev_idx,
+                stream_callback=RealtimeASR(
+                    input_sample_rate=SAMPLE_RATE,
+                    vad_free=args.vad_free,
+                    vad_backend=args.vad_backend,
+                ).pyaudio_callback,
+                frames_per_buffer=int(SAMPLE_RATE * chunk_size / 1000) - 1,
+            )
 
         print("Listening...")
 
