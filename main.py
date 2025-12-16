@@ -21,6 +21,7 @@ from ten_vad import TenVad
 class VadDecision:
     should_transcribe: bool
     detected_end: bool
+    contains_speech: bool | None
 
 
 class BaseVad(ABC):
@@ -34,7 +35,7 @@ class BaseVad(ABC):
 
 class PassthroughVAD(BaseVad):
     def process(self, audio_data: np.ndarray) -> VadDecision:
-        return VadDecision(True, False)
+        return VadDecision(True, False, None)
 
 
 class SileroVAD(BaseVad):
@@ -68,7 +69,7 @@ class SileroVAD(BaseVad):
 
     def process(self, audio_data: np.ndarray) -> VadDecision:
         if audio_data.size == 0:
-            return VadDecision(True, False)
+            return VadDecision(True, False, None)
 
         was_active = self.iterator.triggered
         saw_start = False
@@ -97,7 +98,9 @@ class SileroVAD(BaseVad):
         if saw_end and not should_transcribe:
             should_transcribe = was_active
 
-        return VadDecision(should_transcribe, saw_end)
+        chunk_has_speech = was_active or saw_start or self.iterator.triggered
+
+        return VadDecision(should_transcribe, saw_end, chunk_has_speech)
 
     def reset(self) -> None:
         self.iterator.reset_states()
@@ -126,7 +129,7 @@ class TenVadBackend(BaseVad):
 
     def process(self, audio_data: np.ndarray) -> VadDecision:
         if audio_data.size == 0:
-            return VadDecision(True, False)
+            return VadDecision(True, False, None)
 
         scaled_audio = np.clip(np.round(audio_data * 32768.0), -32768, 32767).astype(
             np.int16
@@ -134,7 +137,7 @@ class TenVadBackend(BaseVad):
         total = scaled_audio.shape[0]
         num_windows = (total + self.hop_size - 1) // self.hop_size
         if num_windows == 0:
-            return VadDecision(self.triggered, False)
+            return VadDecision(self.triggered, False, self.triggered)
 
         if total % self.hop_size:
             scaled_audio = np.pad(
@@ -167,7 +170,8 @@ class TenVadBackend(BaseVad):
                         self.silence_samples = 0
 
         should_transcribe = self.triggered or saw_start or saw_end
-        return VadDecision(should_transcribe, saw_end)
+        chunk_has_speech = self.triggered or saw_start
+        return VadDecision(should_transcribe, saw_end, chunk_has_speech)
 
 
 class RealtimeASR:
@@ -217,6 +221,11 @@ class RealtimeASR:
         self.input_sample_rate = input_sample_rate
         self.chunk_ms = self.lookahead_size + self.ENCODER_STEP_LENGTH
         self.vad_free = vad_free
+        # rolling SNR tracking
+        self.noise_rms = 1e-4
+        self.speech_rms = 1e-4
+        self.snr_alpha = 0.95
+        self.last_snr_db: float | None = None
         self.vad = self.init_vad(
             backend=vad_backend,
             vad_threshold=vad_threshold,
@@ -332,8 +341,9 @@ class RealtimeASR:
         audio_data = audio_data / 32768.0
         audio_data = self.resample_audio(audio_data)
 
-        should_run_asr, vad_detected_end = self.should_transcribe(audio_data)
-        if not should_run_asr:
+        decision = self.should_transcribe(audio_data)
+        self.update_snr(audio_data, decision.contains_speech)
+        if not decision.should_transcribe:
             self.reset()
             return None
 
@@ -375,7 +385,7 @@ class RealtimeASR:
         final_text = final_streaming_tran[0]
 
         # Reset caches when ASR marks the end of an utterance or when VAD ends.
-        if "<EOU>" in final_text or vad_detected_end:
+        if "<EOU>" in final_text or decision.detected_end:
             self.reset()
 
         return final_text
@@ -383,18 +393,43 @@ class RealtimeASR:
     def should_transcribe(self, audio_data: np.ndarray):
         """Use the configured VAD backend to decide whether to feed audio to the ASR.
 
-        Returns a tuple of (should_transcribe, vad_detected_end) so callers can
-        run inference on chunks that contain the VAD end marker before resetting
-        caches for the next utterance.
+        Returns a VadDecision so callers can run inference on chunks that contain
+        the VAD end marker before resetting caches for the next utterance.
         """
-        decision = self.vad.process(audio_data)
-        return decision.should_transcribe, decision.detected_end
+        return self.vad.process(audio_data)
+
+    def update_snr(self, audio_data: np.ndarray, is_speech: bool | None):
+        """Update rolling speech/noise RMS estimates and store latest SNR dB."""
+        if is_speech is None or audio_data.size == 0:
+            return None
+
+        rms = float(np.sqrt(np.mean(np.square(audio_data)) + 1e-12))
+        if is_speech:
+            self.speech_rms = (
+                self.snr_alpha * self.speech_rms + (1 - self.snr_alpha) * rms
+            )
+        else:
+            self.noise_rms = (
+                self.snr_alpha * self.noise_rms + (1 - self.snr_alpha) * rms
+            )
+
+        self.last_snr_db = 20 * np.log10(
+            max(self.speech_rms, 1e-6) / max(self.noise_rms, 1e-6)
+        )
+        return self.last_snr_db
 
     def pyaudio_callback(self, in_data, frame_count, time_info, status):
         signal = np.frombuffer(in_data, dtype=np.int16)
         text = self.transcribe_chunk(signal)
+        if self.last_snr_db is not None:
+            print(f"SNR: {self.last_snr_db:5.1f} dB", end="\r")
         if text:
-            print(text, end="\r")
+            prefix = (
+                f"SNR: {self.last_snr_db:5.1f} dB | "
+                if self.last_snr_db is not None
+                else ""
+            )
+            print(f"{prefix}{text}", end="\r")
             if "<EOU>" in text:
                 print("\r\n", end="")
         return (in_data, pa.paContinue)
