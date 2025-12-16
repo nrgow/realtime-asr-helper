@@ -4,6 +4,7 @@ import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from math import gcd
+from pathlib import Path
 
 import nemo.collections.asr as nemo_asr
 import numpy as np
@@ -12,6 +13,7 @@ import torch
 from nemo.collections.asr.models.rnnt_bpe_models import EncDecRNNTBPEModel
 from nemo.collections.asr.parts.utils.rnnt_utils import Hypothesis
 from omegaconf import OmegaConf
+from scipy.io import wavfile
 from scipy.signal import resample_poly
 from silero_vad import VADIterator, load_silero_vad
 from ten_vad import TenVad
@@ -435,6 +437,105 @@ class RealtimeASR:
         return (in_data, pa.paContinue)
 
 
+def _normalize_audio_to_int16(audio: np.ndarray) -> np.ndarray:
+    """Convert mono audio to int16 range, scaling floats or wider ints safely."""
+    if audio.ndim > 1:
+        audio = np.mean(audio, axis=1)
+
+    if np.issubdtype(audio.dtype, np.floating):
+        audio = np.clip(audio, -1.0, 1.0)
+        return (audio * 32767.0).astype(np.int16, copy=False)
+
+    if audio.dtype == np.int16:
+        return audio
+
+    info = np.iinfo(audio.dtype)
+    max_abs = float(max(abs(info.min), info.max))
+    scaled = np.clip(audio.astype(np.float32), info.min, info.max) / max_abs
+    return (scaled * 32767.0).astype(np.int16, copy=False)
+
+
+def stream_wav_file(
+    wav_path: Path,
+    asr: RealtimeASR,
+    chunk_ms: int | None = None,
+    pad_silence_ms: int = 500,
+) -> tuple[list[str], list[str]]:
+    """Stream a wav file through the realtime ASR and collect transcripts."""
+    sample_rate, audio = wavfile.read(wav_path)
+    audio_int16 = _normalize_audio_to_int16(audio)
+
+    chunk_ms = chunk_ms or (
+        RealtimeASR.lookahead_size + RealtimeASR.ENCODER_STEP_LENGTH
+    )
+    chunk_samples = max(1, int(sample_rate * chunk_ms / 1000))
+    asr.input_sample_rate = sample_rate
+    asr.reset()
+    asr.reset_vad_state()
+
+    raw_texts: list[str] = []
+    utterances: list[str] = []
+    current_utterance: str | None = None
+
+    def process_text(text: str | None):
+        nonlocal current_utterance
+        if not text:
+            return
+        raw_texts.append(text)
+        cleaned = text.replace("<EOU>", "").strip()
+        if cleaned:
+            current_utterance = cleaned
+        if "<EOU>" in text and current_utterance:
+            utterances.append(current_utterance)
+            current_utterance = None
+
+    for start in range(0, audio_int16.shape[0], chunk_samples):
+        chunk = audio_int16[start : start + chunk_samples]
+        process_text(asr.transcribe_chunk(chunk))
+
+    if pad_silence_ms > 0:
+        silence_samples = int(sample_rate * pad_silence_ms / 1000)
+        if silence_samples:
+            silence = np.zeros(silence_samples, dtype=np.int16)
+            process_text(asr.transcribe_chunk(silence))
+
+    if current_utterance and (not utterances or utterances[-1] != current_utterance):
+        utterances.append(current_utterance)
+
+    asr.reset()
+    asr.reset_vad_state()
+    return raw_texts, utterances
+
+
+def simulate_wav_files(
+    wav_paths: list[Path],
+    *,
+    vad_free: bool = False,
+    vad_backend: str = "silero",
+    vad_threshold: float | None = None,
+    chunk_ms: int | None = None,
+    pad_silence_ms: int = 500,
+) -> dict[Path, dict[str, list[str]]]:
+    """Stream multiple wavs through a single ASR instance and collect outputs."""
+    asr = RealtimeASR(
+        input_sample_rate=RealtimeASR.TARGET_SAMPLE_RATE,
+        vad_free=vad_free,
+        vad_backend=vad_backend,
+        vad_threshold=vad_threshold,
+    )
+
+    results: dict[Path, dict[str, list[str]]] = {}
+    for wav_path in wav_paths:
+        raw_texts, utterances = stream_wav_file(
+            wav_path,
+            asr,
+            chunk_ms=chunk_ms,
+            pad_silence_ms=pad_silence_ms,
+        )
+        results[wav_path] = {"raw": raw_texts, "utterances": utterances}
+    return results
+
+
 def main():
     parser = argparse.ArgumentParser(description="Realtime ASR")
     parser.add_argument(
@@ -448,7 +549,57 @@ def main():
         default="silero",
         help="Choose a VAD backend (ignored when --vad-free is set).",
     )
+    parser.add_argument(
+        "--vad-threshold",
+        type=float,
+        default=None,
+        help="Override the VAD speech probability threshold (backend-specific default otherwise).",
+    )
+    parser.add_argument(
+        "--simulate-wavs",
+        nargs="+",
+        type=Path,
+        help="Stream one or more wav files instead of microphone input.",
+    )
+    parser.add_argument(
+        "--chunk-ms",
+        type=int,
+        default=None,
+        help="Chunk size (ms) for wav simulation; defaults to model lookahead+encoder step.",
+    )
+    parser.add_argument(
+        "--pad-silence-ms",
+        type=int,
+        default=800,
+        help="Trailing silence fed after each wav to coax VAD/<EOU> to close the stream.",
+    )
     args = parser.parse_args()
+
+    if args.simulate_wavs:
+        results = simulate_wav_files(
+            wav_paths=[Path(p) for p in args.simulate_wavs],
+            vad_free=args.vad_free,
+            vad_backend=args.vad_backend,
+            vad_threshold=args.vad_threshold,
+            chunk_ms=args.chunk_ms,
+            pad_silence_ms=args.pad_silence_ms,
+        )
+        for wav_path, data in results.items():
+            print(wav_path)
+            if data["utterances"]:
+                print("  utterances:")
+                for idx, text in enumerate(data["utterances"], start=1):
+                    print(f"    {idx:02d}: {text}")
+            else:
+                print("  utterances: <none>")
+
+            if data["raw"]:
+                print("  raw stream:")
+                for idx, text in enumerate(data["raw"], start=1):
+                    print(f"    {idx:02d}: {text}")
+            else:
+                print("  raw stream: <none>")
+        return
 
     SAMPLE_RATE = 48000  # Hz read from microphone
     chunk_size = RealtimeASR.lookahead_size + RealtimeASR.ENCODER_STEP_LENGTH
@@ -478,6 +629,7 @@ def main():
                     input_sample_rate=SAMPLE_RATE,
                     vad_free=args.vad_free,
                     vad_backend=args.vad_backend,
+                    vad_threshold=args.vad_threshold,
                 ).pyaudio_callback,
                 frames_per_buffer=int(SAMPLE_RATE * chunk_size / 1000) - 1,
             )

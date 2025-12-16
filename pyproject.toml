@@ -1,5 +1,5 @@
 [project]
-name = "realtime-asr-demo"
+name = "realtime-asr-helper"
 version = "0.1.0"
 description = "Add your description here"
 readme = "README.md"
