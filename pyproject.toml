@@ -1,0 +1,16 @@
+[project]
+name = "realtime-asr-demo"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+requires-python = ">=3.11.13"
+dependencies = [
+    "ml-dtypes>=0.4.0",
+    "nemo-toolkit[asr]>=2.6.0",
+    "onnx==1.18.0",
+    "pyaudio>=0.2.14",
+    "scipy>=1.16.3",
+    "silero-vad>=6.2.0",
+    "ten-vad>=1.0.6.8",
+    "torchaudio>=2.9.1",
+]
